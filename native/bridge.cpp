@@ -59,6 +59,75 @@ static bool materialOK(void* w,int id){
     auto begin=at<uintptr_t>(w,0x15B0),end=at<uintptr_t>(w,0x15B8);
     return end>=begin && (end-begin)%0x128==0 && id>=0 && size_t(id)<(end-begin)/0x128 && (end-begin)/0x128<128;
 }
+
+// The C# BuildProfile already contains these six exact-build patches. The
+// integrated menu previously cleared MachineSpec.locked but omitted the
+// native driver-selection/control-mask patches, so the excavator could be
+// entered without becoming driveable. Keep this table byte-for-byte aligned
+// with BuildProfile.Unlock.
+static void enableExcavatorDrivePath(){
+    struct Site { uintptr_t rva; const unsigned char* before; const unsigned char* after; size_t size; };
+    static const unsigned char b0[]={0x0F,0x85,0x72,0x01,0x00,0x00}, a0[]={0x90,0x90,0x90,0x90,0x90,0x90};
+    static const unsigned char b1[]={0x75,0x29}, a1[]={0x90,0x90};
+    static const unsigned char b2[]={0x74,0x0C}, a2[]={0xEB,0x0C};
+    static const unsigned char b3[]={0x0F,0x94,0x44,0x24,0x20}, a3[]={0xC6,0x44,0x24,0x20,0x01};
+    static const unsigned char b4[]={0x74,0x36}, a4[]={0xEB,0x36};
+    static const unsigned char b5[]={0x75,0x30}, a5[]={0x90,0x90};
+    static const Site sites[]={
+        {0x947DE0,b0,a0,sizeof(b0)}, {0x953675,b1,a1,sizeof(b1)},
+        {0x951C2A,b2,a2,sizeof(b2)}, {0x5ADF6B,b3,a3,sizeof(b3)},
+        {0x5ADC68,b4,a4,sizeof(b4)}, {0x5E3966,b5,a5,sizeof(b5)}
+    };
+    bool needsWrite[sizeof(sites)/sizeof(sites[0])]{};
+    for(size_t i=0;i<sizeof(sites)/sizeof(sites[0]);++i){
+        auto address=(void*)(base+sites[i].rva);
+        if(!readable(address,sites[i].size))throw "No se puede leer el perfil de controles de la excavadora";
+        if(memcmp(address,sites[i].after,sites[i].size)==0)continue;
+        if(memcmp(address,sites[i].before,sites[i].size)!=0)throw "El perfil de controles no coincide con esta build; no se ha modificado";
+        needsWrite[i]=true;
+    }
+    bool any=false;for(bool value:needsWrite)any|=value;
+    if(!any)return;
+
+    // Pause other game threads while changing executable instructions.
+    std::vector<HANDLE> paused;
+    auto resume=[&](){for(auto it=paused.rbegin();it!=paused.rend();++it){ResumeThread(*it);CloseHandle(*it);}paused.clear();};
+    HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+    if(snap==INVALID_HANDLE_VALUE)throw "No se pudieron pausar los hilos para habilitar los controles";
+    THREADENTRY32 entry{};entry.dwSize=sizeof(entry);bool suspendFailed=false;
+    if(Thread32First(snap,&entry))do{
+        if(entry.th32OwnerProcessID!=GetCurrentProcessId()||entry.th32ThreadID==GetCurrentThreadId())continue;
+        HANDLE thread=OpenThread(THREAD_SUSPEND_RESUME,FALSE,entry.th32ThreadID);
+        if(!thread||SuspendThread(thread)==DWORD(-1)){if(thread)CloseHandle(thread);suspendFailed=true;break;}
+        paused.push_back(thread);
+    }while(Thread32Next(snap,&entry));
+    CloseHandle(snap);
+    if(suspendFailed){resume();throw "No se pudieron pausar todos los hilos; no se han aplicado los controles";}
+
+    std::vector<size_t> changed;
+    auto writeSite=[&](const Site& site,const unsigned char* bytes)->bool{
+        auto address=(void*)(base+site.rva);DWORD old=0;
+        if(!VirtualProtect(address,site.size,PAGE_EXECUTE_READWRITE,&old))return false;
+        memcpy(address,bytes,site.size);
+        FlushInstructionCache(GetCurrentProcess(),address,site.size);
+        DWORD ignored=0;bool restored=VirtualProtect(address,site.size,old,&ignored)!=FALSE;
+        return restored&&memcmp(address,bytes,site.size)==0;
+    };
+    bool ok=true;
+    for(size_t i=0;i<sizeof(sites)/sizeof(sites[0]);++i){
+        if(!needsWrite[i])continue;
+        changed.push_back(i);
+        if(!writeSite(sites[i],sites[i].after)){ok=false;break;}
+    }
+    if(!ok){
+        bool rollback=true;
+        for(auto it=changed.rbegin();it!=changed.rend();++it)
+            if(!writeSite(sites[*it],sites[*it].before))rollback=false;
+        resume();
+        throw rollback?"No se pudieron aplicar los controles de la excavadora; se revirtieron los cambios":"Falló la aplicación y también la reversión de los controles; cierra el juego";
+    }
+    resume();
+}
 static void snapshot(void* w){
     std::string out="{\"ok\":true,\"materials\":[";
     auto begin=at<uintptr_t>(w,0x15B0),end=at<uintptr_t>(w,0x15B8);
@@ -147,7 +216,10 @@ static void execute(void* w){
             reply("{\"ok\":true,\"vehicle\":"+std::to_string(id)+"}");
         }
         else if(shared->command==4){
-            // Edit the source field, so every gameplay check observes the same unlocked state.
+            // Unlock both the machine specification and the native driver-selection path.
+            // These exact-build instruction patches were present in BuildProfile.cs but
+            // were missing from the integrated native command.
+            enableExcavatorDrivePath();
             auto specs=at<void**>(w,0xE8D8);
             size_t count=(at<uintptr_t>(w,0xE8C8)-at<uintptr_t>(w,0xE8C0))/8;int unlocked=0;
             for(size_t i=0;i<count;i++){
