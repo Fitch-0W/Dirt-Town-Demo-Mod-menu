@@ -1,0 +1,32 @@
+
+name: Build patched Dirt Town DLL
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build patched menu and native DLL
+        shell: pwsh
+        run: .\Build.ps1 -SelfContained
+
+      - name: Publish DLL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DirtTownMenu-excavator-patched-winmm
+          path: artifacts/DirtTownMenu-0.6.3/winmm.dll
+          if-no-files-found: error
+          retention-days: 7
